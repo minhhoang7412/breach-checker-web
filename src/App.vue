@@ -249,7 +249,7 @@ onBeforeUnmount(() => {
             </template>
             <template v-if="limitedSources.length > 0 && errorSources.length > 0"> · </template>
             <template v-if="errorSources.length > 0">
-              {{ errorSources.length }} nguồn tạm bận
+              {{ errorSources.length }} nguồn lỗi
             </template>
           </div>
         </div>
@@ -268,7 +268,7 @@ onBeforeUnmount(() => {
           >
             <template v-if="s.status === 'ok'">✓ {{ s.name }}</template>
             <template v-else-if="s.status === 'limited'">⏳ {{ s.name }} (Limit)</template>
-            <template v-else>⚠ {{ s.name }} (Bận)</template>
+            <template v-else>⚠ {{ s.name }} ({{s.detail}})</template>
           </span>
         </div>      
 
