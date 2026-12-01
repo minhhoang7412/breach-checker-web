@@ -1,7 +1,14 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import type { BreachRecord, EmailCheckResponse, PasswordResult } from './types/breach';
+import { computed, onBeforeUnmount, ref } from 'vue';
+import type {
+  BreachRecord,
+  EmailCheckResponse,
+  PasswordResult,
+  SourceStatus,
+} from './types/breach';
 import { checkPasswordHibp } from './services/hibpClient';
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const activeTab = ref<'email' | 'password'>('email');
 
@@ -12,6 +19,26 @@ const emailError = ref('');
 const emailResponse = ref<EmailCheckResponse | null>(null);
 const selectedBreach = ref<BreachRecord | null>(null);
 
+let emailAbortController: AbortController | null = null;
+
+// --- Computed trạng thái từng nguồn API ---
+const allSources = computed<SourceStatus[]>(
+  () => emailResponse.value?.sources ?? []
+);
+const okSources = computed<SourceStatus[]>(() =>
+  allSources.value.filter((s) => s.status === 'ok')
+);
+const limitedSources = computed<SourceStatus[]>(() =>
+  allSources.value.filter((s) => s.status === 'limited')
+);
+const errorSources = computed<SourceStatus[]>(() =>
+  allSources.value.filter((s) => s.status === 'error')
+);
+const failedSources = computed<SourceStatus[]>(() => [
+  ...limitedSources.value,
+  ...errorSources.value,
+]);
+
 // --- State kiểm tra Mật khẩu ---
 const passwordInput = ref('');
 const showPassword = ref(false);
@@ -19,12 +46,23 @@ const pwdLoading = ref(false);
 const pwdError = ref('');
 const pwdResult = ref<PasswordResult | null>(null);
 
-async function handleCheckEmail() {
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return fallback;
+}
+
+async function handleCheckEmail(): Promise<void> {
   const target = emailInput.value.trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) {
+  if (!EMAIL_REGEX.test(target)) {
     emailError.value = 'Vui lòng nhập một địa chỉ email hợp lệ.';
     return;
   }
+
+  // Hủy request trước đó nếu còn đang chạy
+  emailAbortController?.abort();
+  emailAbortController = new AbortController();
 
   emailError.value = '';
   emailResponse.value = null;
@@ -32,23 +70,57 @@ async function handleCheckEmail() {
   emailLoading.value = true;
 
   try {
-    const res = await fetch(`/api/check-email?email=${encodeURIComponent(target)}`);
-    const data: EmailCheckResponse = await res.json();
+    const res = await fetch(
+      `/api/check-email?email=${encodeURIComponent(target)}`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: emailAbortController.signal,
+      }
+    );
+
+    // Đọc text trước rồi parse JSON để tránh crash nếu server trả về trang lỗi HTML (502/500)
+    const rawText = await res.text();
+    let parsed: Partial<EmailCheckResponse> | null = null;
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Partial<EmailCheckResponse>) : null;
+    } catch {
+      parsed = null;
+    }
+
     if (!res.ok) {
-      throw new Error(data.error || `Lỗi máy chủ (HTTP ${res.status})`);
+      throw new Error(parsed?.error || `Lỗi máy chủ (HTTP ${res.status})`);
     }
-    emailResponse.value = data;
-    if (data.records.length > 0) {
-      selectedBreach.value = data.records[0];
+    if (!parsed) {
+      throw new Error('Phản hồi từ máy chủ không đúng định dạng JSON.');
     }
-  } catch (err: any) {
-    emailError.value = err?.message || 'Không thể kết nối tới máy chủ kiểm tra.';
+
+    // Chuẩn hóa phòng trường hợp dữ liệu cache cũ thiếu mảng records/sources
+    const normalized: EmailCheckResponse = {
+      email: parsed.email || target,
+      records: Array.isArray(parsed.records) ? parsed.records : [],
+      sources: Array.isArray(parsed.sources) ? parsed.sources : [],
+      cached: Boolean(parsed.cached),
+    };
+
+    emailResponse.value = normalized;
+    // Lấy phần tử từ ref reactive để phép so sánh (selectedBreach === item) trong template luôn khớp
+    selectedBreach.value = emailResponse.value.records[0] ?? null;
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return;
+    }
+    emailError.value = getErrorMessage(
+      err,
+      'Không thể kết nối tới máy chủ kiểm tra.'
+    );
   } finally {
     emailLoading.value = false;
   }
 }
 
-async function handleCheckPassword() {
+async function handleCheckPassword(): Promise<void> {
+  // Không trim() mật khẩu vì khoảng trắng đầu/cuối cũng là ký tự hợp lệ của mật khẩu
   if (!passwordInput.value) {
     pwdError.value = 'Vui lòng nhập mật khẩu cần kiểm tra.';
     return;
@@ -64,8 +136,8 @@ async function handleCheckPassword() {
       leakCount,
       checkedAt: new Date().toLocaleTimeString('vi-VN'),
     };
-  } catch (err: any) {
-    pwdError.value = err?.message || 'Lỗi kết nối tới HIBP API.';
+  } catch (err: unknown) {
+    pwdError.value = getErrorMessage(err, 'Lỗi kết nối tới HIBP API.');
   } finally {
     pwdLoading.value = false;
   }
@@ -79,12 +151,42 @@ function getRemediation(rec: BreachRecord): string[] {
       'Bật xác thực 2 bước (2FA) bằng ứng dụng Authenticator.',
     ];
   }
+
+  const target = `${rec.breachName} ${rec.domain}`.toLowerCase();
+  if (target.includes('facebook') || target.includes('fb')) {
+    return [
+      'Vào Cài đặt Facebook - Trung tâm tài khoản - Mật khẩu và bảo mật để đổi mật khẩu ngay.',
+      'Mở mục Nơi bạn đã đăng nhập và đăng xuất khỏi toàn bộ thiết bị lạ.',
+      'Bật xác thực 2 yếu tố (2FA) bằng ứng dụng Authenticator.',
+    ];
+  }
+  if (target.includes('google') || target.includes('gmail')) {
+    return [
+      'Truy cập myaccount.google.com/security để đổi mật khẩu và bật Xác minh 2 bước.',
+      'Kiểm tra mục Thiết bị của bạn và đăng xuất tất cả thiết bị không nhận ra.',
+    ];
+  }
+  if (
+    target.includes('shopee') ||
+    target.includes('lazada') ||
+    target.includes('tiki')
+  ) {
+    return [
+      'Đổi ngay mật khẩu đăng nhập và mã PIN ví thanh toán liên kết.',
+      'Cảnh giác với cuộc gọi giả danh shipper hoặc CSKH đọc đúng thông tin cá nhân.',
+    ];
+  }
+
   return [
     `Đổi mật khẩu ngay tại dịch vụ ${rec.breachName} nếu bạn vẫn còn sử dụng.`,
     'Nếu từng dùng chung mật khẩu này cho Gmail, Facebook hoặc Ngân hàng, hãy đổi ngay trên tất cả các tài khoản đó.',
     'Bật xác thực 2 bước (2FA) và cảnh giác với email lừa đảo (phishing) nhắc đến thông tin cũ.',
   ];
 }
+
+onBeforeUnmount(() => {
+  emailAbortController?.abort();
+});
 </script>
 
 <template>
@@ -123,20 +225,52 @@ function getRemediation(rec: BreachRecord): string[] {
       <p v-if="emailError" class="alert alert-warning">{{ emailError }}</p>
 
       <div v-if="emailResponse">
+        
+        <!-- Trường hợp 1: Có phát hiện rò rỉ -->
         <div v-if="emailResponse.records.length > 0" class="alert alert-danger">
-          <strong>NGUY HIỂM:</strong> Phát hiện {{ emailResponse.records.length }} vụ rò rỉ liên quan đến
-          <code>{{ emailResponse.email }}</code>.
-        </div>
-        <div v-else-if="emailResponse.warnings.length > 0" class="alert alert-warning">
-          <strong>CHƯA ĐẦY ĐỦ:</strong> Một số nguồn API đang bận hoặc giới hạn tốc độ.
-        </div>
-        <div v-else class="alert alert-safe">
-          <strong>AN TOÀN:</strong> Chưa phát hiện rò rỉ công khai cho <code>{{ emailResponse.email }}</code>.
+          <strong>PHÁT HIỆN {{ emailResponse.records.length }} VỤ RÒ RỈ</strong> cho
+          <code>{{ emailResponse.email }}</code>
+          <span v-if="failedSources.length > 0" class="alert-sub">
+            ({{ failedSources.length }} nguồn đang limit / tạm bận)
+          </span>
         </div>
 
-        <ul v-if="emailResponse.warnings.length > 0" class="warning-list">
-          <li v-for="(w, idx) in emailResponse.warnings" :key="idx">Lưu ý: {{ w }}</li>
-        </ul>
+        <!-- Trường hợp 2: Sạch ở tất cả nguồn -->
+        <div v-else-if="failedSources.length === 0" class="alert alert-safe">
+          <strong>AN TOÀN:</strong> Không phát hiện rò rỉ ở cả {{ okSources.length }} nguồn.
+        </div>
+
+        <!-- Trường hợp 3: Sạch ở một số nguồn, còn lại đang limit/bận -->
+        <div v-else-if="okSources.length > 0" class="alert alert-partial">
+          <div><strong>Không phát hiện rò rỉ ở {{ okSources.length }} nguồn</strong></div>
+          <div class="alert-sub">
+            <template v-if="limitedSources.length > 0">
+              {{ limitedSources.length }} nguồn đang limit
+            </template>
+            <template v-if="limitedSources.length > 0 && errorSources.length > 0"> · </template>
+            <template v-if="errorSources.length > 0">
+              {{ errorSources.length }} nguồn tạm bận
+            </template>
+          </div>
+        </div>
+
+        <!-- Trường hợp 4: Cả 3 nguồn đều limit/lỗi -->
+        <div v-else class="alert alert-warning">
+          <strong>TẠM KHÔNG KIỂM TRA ĐƯỢC:</strong> Cả {{ failedSources.length }} nguồn đều đang limit hoặc tạm bận. Vui lòng thử lại sau.
+        </div>
+
+        <!-- Thẻ trạng thái chi tiết từng nguồn -->
+        <div class="source-badges">
+          <span
+            v-for="s in emailResponse.sources"
+            :key="s.name"
+            :class="['badge', `badge-${s.status}`]"
+          >
+            <template v-if="s.status === 'ok'">✓ {{ s.name }}</template>
+            <template v-else-if="s.status === 'limited'">⏳ {{ s.name }} (Limit)</template>
+            <template v-else>⚠ {{ s.name }} (Bận)</template>
+          </span>
+        </div>      
 
         <div v-if="emailResponse.records.length > 0" class="results-grid">
           <div class="breach-list">
@@ -288,5 +422,42 @@ function getRemediation(rec: BreachRecord): string[] {
 
 .footer {
   margin-top: 20px; text-align: center; font-size: 0.85rem; color: #94a3b8;
+}
+.alert-partial {
+  background: #0f293a;
+  border: 1px solid #38bdf8;
+  color: #e0f2fe;
+}
+.alert-sub {
+  margin-top: 4px;
+  font-size: 0.88rem;
+  color: #fde68a;
+}
+.source-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.badge {
+  font-size: 0.8rem;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-weight: 500;
+}
+.badge-ok {
+  background: #064e3b;
+  color: #a7f3d0;
+  border: 1px solid #10b981;
+}
+.badge-limited {
+  background: #451a03;
+  color: #fde68a;
+  border: 1px solid #f59e0b;
+}
+.badge-error {
+  background: #334155;
+  color: #cbd5e1;
+  border: 1px solid #64748b;
 }
 </style>

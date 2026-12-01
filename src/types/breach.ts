@@ -11,10 +11,23 @@ export interface BreachRecord {
   apiSource: string;
 }
 
+export interface SourceStatus {
+  name: string;
+  status: 'ok' | 'limited' | 'error';
+  detail?: string;
+}
+
 export interface EmailCheckResponse {
   email: string;
   records: BreachRecord[];
-  warnings: string[];
+  sources: SourceStatus[];
+  cached: boolean;
+  error?: string;
+}
+
+export interface EmailCheckResponse {
+  email: string;
+  records: BreachRecord[];
   cached: boolean;
   error?: string;
 }

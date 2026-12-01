@@ -15,6 +15,17 @@ interface BreachRecord {
   apiSource: string;
 }
 
+interface SourceStatus {
+  name: string;
+  status: 'ok' | 'limited' | 'error';
+  detail?: string;
+}
+
+interface SourceFetchResult {
+  records: BreachRecord[];
+  source: SourceStatus;
+}
+
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CACHE_TTL_SECONDS = 86400; // 24 giờ
@@ -22,13 +33,13 @@ const CACHE_TTL_SECONDS = 86400; // 24 giờ
 export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   const url = new URL(request.url);
   const email = (url.searchParams.get('email') || '').trim().toLowerCase();
-
+  console.log('>>> [API HIT]', email);
   if (!EMAIL_REGEX.test(email)) {
     return jsonResponse({ error: 'Địa chỉ email không hợp lệ.' }, 400);
   }
 
   // 1. Kiểm tra Cache theo mã băm SHA-256 (không lưu email thô vào KV)
-  const cacheKey = `email:${await sha256Hex(email)}`;
+  const cacheKey = `email:v2:${await sha256Hex(email)}`;
   if (env.BREACH_CACHE) {
     const cached = await env.BREACH_CACHE.get(cacheKey);
     if (cached) {
@@ -44,7 +55,9 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
     fetchHudsonRock(email),
   ]);
 
-  const warnings = [xonRes.warning, lcRes.warning, hrRes.warning].filter(Boolean) as string[];
+  const sources: SourceStatus[] = [xonRes.source, lcRes.source, hrRes.source];
+  const allOk = sources.every((s) => s.status === 'ok');
+  // const warnings = [xonRes.warning, lcRes.warning, hrRes.warning].filter(Boolean) as string[];
   const combined: BreachRecord[] = [...xonRes.records];
 
   // Gộp LeakCheck và khử trùng lặp với XposedOrNot
@@ -68,19 +81,26 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   combined.push(...hrRes.records);
   combined.sort((a, b) => b.breachDate.localeCompare(a.breachDate));
 
-  const payload = { email, records: combined, warnings, cached: false };
+  // const payload = { email, records: combined, warnings, cached: false };
+  const payload = { email, records: combined, sources, cached: false };
 
   // Chỉ cache khi cả 3 API đều không lỗi để tránh lưu kết quả thiếu
-  if (env.BREACH_CACHE && warnings.length === 0) {
-    await env.BREACH_CACHE.put(cacheKey, JSON.stringify(payload), {
-      expirationTtl: CACHE_TTL_SECONDS,
+  // if (env.BREACH_CACHE && warnings.length === 0) {
+  //   await env.BREACH_CACHE.put(cacheKey, JSON.stringify(payload), {
+  //     expirationTtl: CACHE_TTL_SECONDS,
+  //   });
+  // }
+  if (env.BREACH_CACHE && allOk) {
+  await env.BREACH_CACHE.put(cacheKey, JSON.stringify(payload), {
+    expirationTtl: CACHE_TTL_SECONDS,
     });
   }
 
   return jsonResponse(payload, 200);
 };
 
-async function fetchXposedOrNot(email: string) {
+async function fetchXposedOrNot(email: string): Promise<SourceFetchResult> {
+  const name = 'XposedOrNot';
   const records: BreachRecord[] = [];
   try {
     const res = await fetch(
@@ -88,9 +108,15 @@ async function fetchXposedOrNot(email: string) {
       { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(12000) }
     );
 
-    if (res.status === 404) return { records, warning: null };
-    if (res.status === 429) return { records, warning: 'XposedOrNot đang giới hạn tốc độ (429).' };
-    if (!res.ok) return { records, warning: `XposedOrNot trả về HTTP ${res.status}.` };
+    if (res.status === 404) {
+      return { records, source: { name, status: 'ok' } };
+    }
+    if (res.status === 403 || res.status === 429) {
+      return { records, source: { name, status: 'limited', detail: `HTTP ${res.status}` } };
+    }
+    if (!res.ok) {
+      return { records, source: { name, status: 'error', detail: `HTTP ${res.status}` } };
+    }
 
     const data: any = await res.json();
     const details = data?.ExposedBreaches?.breaches_details;
@@ -106,32 +132,52 @@ async function fetchXposedOrNot(email: string) {
           industry: item.industry || 'Không rõ',
           exposedData: String(item.xposed_data || 'Không rõ').replace(/;/g, ', '),
           description: item.details || 'Không có mô tả chi tiết.',
-          apiSource: 'XposedOrNot',
+          apiSource: name,
         });
       }
     }
-    return { records, warning: null };
-  } catch (err: any) {
-    return { records, warning: `XposedOrNot lỗi kết nối: ${err?.message || 'Timeout'}` };
+    return { records, source: { name, status: 'ok' } };
+  } catch {
+    return { records, source: { name, status: 'error', detail: 'Timeout' } };
   }
 }
 
-async function fetchLeakCheck(email: string) {
+async function fetchLeakCheck(email: string): Promise<SourceFetchResult> {
+  const sourceName = 'LeakCheck';
   const records: BreachRecord[] = [];
+  const url = `https://leakcheck.io/api/public?check=${encodeURIComponent(email)}`;
+  const options = {
+    headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+    signal: AbortSignal.timeout(12000),
+  };
+
   try {
-    const res = await fetch(
-      `https://leakcheck.io/api/public?check=${encodeURIComponent(email)}`,
-      { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(12000) }
-    );
-    if (res.status === 429) return { records, warning: 'LeakCheck đang giới hạn tốc độ (429).' };
-    if (!res.ok) return { records, warning: `LeakCheck trả về HTTP ${res.status}.` };
+    let res = await fetch(url, options);
+
+    // LeakCheck Public giới hạn 1 request/giây -> chờ 1.2s rồi thử lại 1 lần
+    // if (res.status === 429) {
+    //   await new Promise((r) => setTimeout(r, 1200));
+    //   res = await fetch(url, options);
+    // }
+
+    if (res.status === 429 || res.status === 403) {
+      return { records, source: { name: sourceName, status: 'limited', detail: `HTTP ${res.status}` } };
+    }
+    if (!res.ok) {
+      return { records, source: { name: sourceName, status: 'error', detail: `HTTP ${res.status}` } };
+    }
 
     const data: any = await res.json();
     if (!data?.success) {
-      if (data?.error && String(data.error).toLowerCase() !== 'not found') {
-        return { records, warning: `LeakCheck: ${data.error}` };
+      const errMsg = String(data?.error || '').trim();
+      // "Not found" nghĩa là email sạch -> trả về status 'ok'
+      if (!errMsg || errMsg.toLowerCase() === 'not found') {
+        return { records, source: { name: sourceName, status: 'ok' } };
       }
-      return { records, warning: null };
+      if (errMsg.toLowerCase().includes('limit') || errMsg.toLowerCase().includes('too many')) {
+        return { records, source: { name: sourceName, status: 'limited', detail: errMsg } };
+      }
+      return { records, source: { name: sourceName, status: 'error', detail: errMsg } };
     }
 
     if (data.found > 0 && Array.isArray(data.sources)) {
@@ -141,59 +187,94 @@ async function fetchLeakCheck(email: string) {
           : 'Email, Mật khẩu (có thể)';
 
       for (const src of data.sources) {
-        const name = src.name || 'Không rõ';
+        const breachName = src.name || 'Không rõ';
         records.push({
           targetEmail: email,
-          breachName: name,
-          domain: name.includes('.') ? name : 'Không rõ',
+          breachName,
+          domain: breachName.includes('.') ? breachName : 'Không rõ',
           breachDate: src.date || 'Không rõ',
           exposedRecords: 0,
           passwordRisk: 'Cần kiểm tra',
           industry: 'Không rõ',
           exposedData: fieldsStr,
-          description: `Ghi nhận rò rỉ từ nguồn '${name}' qua LeakCheck Public API.`,
-          apiSource: 'LeakCheck',
+          description: `Ghi nhận rò rỉ từ nguồn '${breachName}' qua LeakCheck Public API.`,
+          apiSource: sourceName,
         });
       }
     }
-    return { records, warning: null };
+
+    return { records, source: { name: sourceName, status: 'ok' } };
   } catch (err: any) {
-    return { records, warning: `LeakCheck lỗi kết nối: ${err?.message || 'Timeout'}` };
+    return {
+      records,
+      source: { name: sourceName, status: 'error', detail: err?.message || 'Timeout' },
+    };
   }
 }
 
-async function fetchHudsonRock(email: string) {
+async function fetchHudsonRock(email: string): Promise<SourceFetchResult> {
+  const sourceName = 'Hudson Rock';
   const records: BreachRecord[] = [];
+  const url = `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-email?email=${encodeURIComponent(email)}`;
+  const options = {
+    headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+    signal: AbortSignal.timeout(12000),
+  };
+
   try {
-    const res = await fetch(
-      `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-email?email=${encodeURIComponent(email)}`,
-      { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(12000) }
-    );
-    if (res.status === 404) return { records, warning: null };
-    if (res.status === 429) return { records, warning: 'Hudson Rock đang giới hạn tốc độ (429).' };
-    if (!res.ok) return { records, warning: `Hudson Rock trả về HTTP ${res.status}.` };
+    let res = await fetch(url, options);
+
+    // Thử lại 1 lần nếu gặp HTTP 429 tạm thời
+    // if (res.status === 429) {
+    //   await new Promise((r) => setTimeout(r, 1200));
+    //   res = await fetch(url, options);
+    // }
+
+    if (res.status === 404) {
+      return { records, source: { name: sourceName, status: 'ok' } };
+    }
+    if (res.status === 429 || res.status === 403) {
+      return { records, source: { name: sourceName, status: 'limited', detail: `HTTP ${res.status}` } };
+    }
+    if (!res.ok) {
+      return { records, source: { name: sourceName, status: 'error', detail: `HTTP ${res.status}` } };
+    }
 
     const data: any = await res.json();
+
+    // Phòng trường hợp API trả HTTP 200 nhưng thông báo giới hạn trong nội dung JSON
+    const msg = String(data?.message || '').toLowerCase();
+    if (msg.includes('rate limit') || msg.includes('too many')) {
+      return { records, source: { name: sourceName, status: 'limited', detail: data.message } };
+    }
+
     if (Array.isArray(data?.stealers)) {
       data.stealers.forEach((s: any, idx: number) => {
         const rawDate = String(s.date_compromised || 'Không rõ');
+        const userServices = Number(s.total_user_services) || 0;
+        const corpServices = Number(s.total_corporate_services) || 0;
+
         records.push({
           targetEmail: email,
           breachName: `[Infostealer #${idx + 1}] Máy tính nhiễm mã độc`,
           domain: s.computer_name || 'Không rõ',
           breachDate: rawDate.length >= 10 ? rawDate.slice(0, 10) : rawDate,
-          exposedRecords: (Number(s.total_user_services) || 0) + (Number(s.total_corporate_services) || 0),
+          exposedRecords: userServices + corpServices,
           passwordRisk: 'CỰC KỲ NGUY HIỂM (Mã độc)',
           industry: 'Infostealer Log',
           exposedData: 'Mật khẩu trình duyệt, Cookies phiên đăng nhập, Thông tin máy',
-          description: `Email nằm trong log mã độc Infostealer. Máy: ${s.computer_name || 'Không rõ'} | HĐH: ${s.operating_system || 'Không rõ'}.`,
-          apiSource: 'Hudson Rock',
+          description: `Email nằm trong log mã độc Infostealer. Máy: ${s.computer_name || 'Không rõ'} | HĐH: ${s.operating_system || 'Không rõ'} | Dịch vụ cá nhân: ${userServices} | Dịch vụ doanh nghiệp: ${corpServices}.`,
+          apiSource: sourceName,
         });
       });
     }
-    return { records, warning: null };
+
+    return { records, source: { name: sourceName, status: 'ok' } };
   } catch (err: any) {
-    return { records, warning: `Hudson Rock lỗi kết nối: ${err?.message || 'Timeout'}` };
+    return {
+      records,
+      source: { name: sourceName, status: 'error', detail: err?.message || 'Timeout' },
+    };
   }
 }
 
