@@ -15,7 +15,7 @@ interface BreachRecord {
   apiSource: string;
 }
 
-const USER_AGENT = 'KetxuTools-WebQuickCheck/1.0';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CACHE_TTL_SECONDS = 86400; // 24 giờ
 
@@ -87,6 +87,7 @@ async function fetchXposedOrNot(email: string) {
       `https://api.xposedornot.com/v1/breach-analytics?email=${encodeURIComponent(email)}`,
       { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(12000) }
     );
+
     if (res.status === 404) return { records, warning: null };
     if (res.status === 429) return { records, warning: 'XposedOrNot đang giới hạn tốc độ (429).' };
     if (!res.ok) return { records, warning: `XposedOrNot trả về HTTP ${res.status}.` };
