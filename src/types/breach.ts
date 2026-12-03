@@ -1,3 +1,5 @@
+export type SourceHealthStatus = 'ok' | 'limited' | 'error';
+
 export interface BreachRecord {
   targetEmail: string;
   breachName: string;
@@ -13,7 +15,7 @@ export interface BreachRecord {
 
 export interface SourceStatus {
   name: string;
-  status: 'ok' | 'limited' | 'error';
+  status: SourceHealthStatus;
   detail?: string;
 }
 
@@ -21,13 +23,6 @@ export interface EmailCheckResponse {
   email: string;
   records: BreachRecord[];
   sources: SourceStatus[];
-  cached: boolean;
-  error?: string;
-}
-
-export interface EmailCheckResponse {
-  email: string;
-  records: BreachRecord[];
   cached: boolean;
   error?: string;
 }
